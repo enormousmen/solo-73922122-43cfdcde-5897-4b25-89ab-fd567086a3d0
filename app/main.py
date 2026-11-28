@@ -275,21 +275,49 @@ def list_waybills(side: Literal["old", "new"]):
         ).fetchall()]
 
 
-@app.post("/admin/reset")
+# 重置时一起清空的三张表：两张运单表 + 领号台账
+RESET_TABLES = "waybills_old, waybills_new, number_claims"
+
+
+class ResetOut(BaseModel):
+    reset: bool
+
+
+@app.post("/admin/reset", response_model=ResetOut,
+          responses={503: {"description": "有未结束的读写事务挡住清空，本次重置已整体撤销，可重试"}})
 def reset():
-    """【仅演练用】清空全部数据，恢复初始状态，便于重复演练。"""
+    """【仅演练用】清空全部数据，恢复初始状态，便于重复演练。
+
+    清库方式：
+      - 三张表用一条 TRUNCATE 集合操作清空（RESTART IDENTITY 让台账自增 id
+        也回到初始值），不做逐行 DELETE；单条语句同时作用于三表，要么全清、要么不清；
+      - 先用 NOWAIT 占住状态行（与领号/切换互斥），再用 NOWAIT 请求三张表的
+        ACCESS EXCLUSIVE 锁。任何未结束的读写事务（持有台账行锁、未提交写入、
+        甚至未结束的只读快照）挡住清空时，锁请求立刻失败而不是排队等待：
+        本重置整体回滚并返回可重试的 503，后续领号/查询也不会排在本重置后面等锁；
+      - 重置不自动重试：锁冲突直接 503，由值班员稍后重试（避免客户端被长时间挂住）。
+    """
     with pool.connection() as conn:
-        def attempt():
+        try:
             with conn.transaction():
-                _lock_state(conn)  # NOWAIT 占住状态行，与领号/切换互斥
-                conn.execute("DELETE FROM waybills_old")
-                conn.execute("DELETE FROM waybills_new")
-                conn.execute("DELETE FROM number_claims")
+                _lock_state(conn)  # NOWAIT：与领号/切换/其它重置互斥
+                # 三表一次性加排它锁；NOWAIT 遇到任何未结束事务立即失败（不排队）
+                conn.execute(
+                    "LOCK TABLE " + RESET_TABLES + " IN ACCESS EXCLUSIVE MODE NOWAIT"
+                )
+                # 已持有 ACCESS EXCLUSIVE，TRUNCATE 不会再等待；三表原子清空
+                conn.execute("TRUNCATE " + RESET_TABLES + " RESTART IDENTITY")
+                # 发号状态恢复初始值（与 schema.sql 中的默认值一致）
                 conn.execute(
                     "UPDATE allocator_state SET switched = FALSE, max_no = NULL, old_cursor = 1,"
                     " new_cursor = NULL, old_remaining = NULL, new_remaining = 0,"
                     " old_need = NULL, new_need = NULL, switched_at = NULL WHERE id = TRUE"
                 )
                 return {"reset": True}
-
-        return _run_serialized(attempt)
+        except LockNotAvailable:
+            # 事务块已回滚（清空与状态修改全部撤销、锁全部释放），不重试直接 503
+            raise HTTPException(
+                503,
+                "有未结束的事务正在使用运单表或领号台账，本次重置已整体撤销，请稍后重试",
+                headers={"Retry-After": "1"},
+            )

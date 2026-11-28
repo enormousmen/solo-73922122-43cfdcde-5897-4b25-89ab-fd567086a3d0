@@ -17,6 +17,9 @@ req() {  # req <方法> <路径> [JSON体]
 }
 
 echo "###### 0. 重置演练环境（仅演示用接口）"
+# 成功: 200 {"reset":true}，三张表一起清空、发号状态复位；
+# 若有未结束的读写事务挡住清空: 503 {"detail":"..."} + Retry-After，稍后重试即可。
+# 持锁 -> 503 -> 解锁后重置 的完整演示见 examples/reset-demo.sh
 req POST /admin/reset
 
 echo ""
@@ -60,3 +63,9 @@ req GET /state
 req GET /claims
 req GET "/waybills?side=old"
 req GET "/waybills?side=new"
+
+echo ""
+echo "###### 6. 演练结束：清库重跑（三表一起清空，发号状态复位）"
+req POST /admin/reset
+req GET /state
+req POST /claims '{"side":"old"}'                       # 清库后重新领号从 1 开始
